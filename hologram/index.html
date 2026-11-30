@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hologram</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #111; color: #fff; font-family: system-ui, sans-serif; }
+    #info { position: absolute; top: 0; left: 0; right: 0; padding: 32px 24px; text-align: center; font-size: 20px; line-height: 1.4; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="info">Tap <b>START AR</b> below to see the hologram in your room.<br>
+    Pull the trigger (or pinch) at any time to bring it back in front of you.</div>
+
+  <!-- Put your video in the same folder and call it video.mp4 -->
+  <video id="video" src="video.mp4" playsinline loop preload="auto" crossorigin="anonymous" style="display:none"></video>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+    // ================= SETTINGS – change these to tune your hologram =================
+    const SETTINGS = {
+      keyColor:   [0.0, 1.0, 0.0], // background colour to remove (R, G, B from 0 to 1). Green = [0, 1, 0]
+      similarity: 0.40,            // raise if green is still showing, lower if the subject is being cut away
+      smoothness: 0.08,            // softness of the cut-out edge
+      spill:      0.10,            // removes green tint from edges of the subject
+      distance:   1.5,             // metres in front of the viewer
+      height:     1.0,             // height of the video panel in metres (1.8 = life-size person)
+      onFloor:    false,           // true = bottom of the video sits on the floor (good for a full-body person)
+      loop:       true,            // play the video on repeat
+      muted:      false            // true = no sound
+    };
+    // =================================================================================
+
+    const video = document.getElementById('video');
+    video.loop = SETTINGS.loop;
+    video.muted = SETTINGS.muted;
+
+    // --- Scene, camera, renderer ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 50);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x000000, 0);   // transparent, so the real room shows through
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local-floor');
+    document.body.appendChild(renderer.domElement);
+
+    // --- Video texture + green-screen (chroma key) shader ---
+    const texture = new THREE.VideoTexture(video);
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
+
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        map:        { value: texture },
+        keyColor:   { value: new THREE.Vector3(...SETTINGS.keyColor) },
+        similarity: { value: SETTINGS.similarity },
+        smoothness: { value: SETTINGS.smoothness },
+        spill:      { value: SETTINGS.spill }
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform sampler2D map;
+        uniform vec3 keyColor;
+        uniform float similarity;
+        uniform float smoothness;
+        uniform float spill;
+        varying vec2 vUv;
+
+        vec2 rgbToUv(vec3 c) {
+          return vec2(
+            c.r * -0.169 + c.g * -0.331 + c.b *  0.500 + 0.5,
+            c.r *  0.500 + c.g * -0.419 + c.b * -0.081 + 0.5
+          );
+        }
+
+        void main() {
+          vec4 rgba = texture2D(map, vUv);
+
+          float chromaDist = distance(rgbToUv(rgba.rgb), rgbToUv(keyColor));
+          float baseMask = chromaDist - similarity;
+          float alpha = pow(clamp(baseMask / smoothness, 0.0, 1.0), 1.5);
+
+          float spillVal = pow(clamp(baseMask / spill, 0.0, 1.0), 1.5);
+          float grey = clamp(dot(rgba.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+          vec3 colour = mix(vec3(grey), rgba.rgb, spillVal);
+
+          if (alpha < 0.01) discard;
+
+          // video is sRGB: convert to linear, then let three.js encode for the display
+          gl_FragColor = vec4(pow(colour, vec3(2.2)), alpha);
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+
+    const panel = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+    panel.visible = false;
+    scene.add(panel);
+
+    function sizePanel() {
+      const aspect = (video.videoWidth && video.videoHeight) ? video.videoWidth / video.videoHeight : 16 / 9;
+      panel.scale.set(SETTINGS.height * aspect, SETTINGS.height, 1);
+    }
+    video.addEventListener('loadedmetadata', sizePanel);
+    sizePanel();
+
+    // --- Place the panel in front of the viewer ---
+    let needsPlacement = false;
+    let framesSinceStart = 0;
+    const headPos = new THREE.Vector3();
+    const headQuat = new THREE.Quaternion();
+    const forward = new THREE.Vector3();
+
+    function placePanel() {
+      const xrCam = renderer.xr.getCamera();
+      xrCam.getWorldPosition(headPos);
+      xrCam.getWorldQuaternion(headQuat);
+
+      forward.set(0, 0, -1).applyQuaternion(headQuat);
+      forward.y = 0;
+      if (forward.lengthSq() < 1e-4) forward.set(0, 0, -1);
+      forward.normalize();
+
+      panel.position.copy(headPos).addScaledVector(forward, SETTINGS.distance);
+      panel.position.y = SETTINGS.onFloor ? SETTINGS.height / 2 : headPos.y;
+      panel.lookAt(headPos.x, panel.position.y, headPos.z);
+      panel.visible = true;
+    }
+
+    // Trigger / pinch = bring the hologram back in front of you
+    for (let i = 0; i < 2; i++) {
+      renderer.xr.getController(i).addEventListener('select', () => { needsPlacement = true; });
+      scene.add(renderer.xr.getController(i));
+    }
+
+    // --- AR button ---
+    const button = ARButton.createButton(renderer, { optionalFeatures: ['local-floor'] });
+    // Start the video on the same tap (browsers need a tap before video with sound can play)
+    button.addEventListener('click', () => { video.play().catch(() => {}); });
+    document.body.appendChild(button);
+
+    renderer.xr.addEventListener('sessionstart', () => {
+      framesSinceStart = 0;
+      needsPlacement = true;
+      video.currentTime = 0;
+      video.play().catch(() => {});
+    });
+    renderer.xr.addEventListener('sessionend', () => {
+      video.pause();
+      panel.visible = false;
+    });
+
+    // --- Render loop ---
+    renderer.setAnimationLoop(() => {
+      if (renderer.xr.isPresenting) {
+        framesSinceStart++;
+        // wait a few frames so the headset position is known before placing
+        if (needsPlacement && framesSinceStart > 3) {
+          placePanel();
+          needsPlacement = false;
+        }
+      }
+      renderer.render(scene, camera);
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
